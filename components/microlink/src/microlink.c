@@ -335,6 +335,8 @@ static void ml_release(microlink_t *ml) {
     if (ml->wg_rx_queue)       { vQueueDelete(ml->wg_rx_queue);       ml->wg_rx_queue = NULL; }
     if (ml->stun_rx_queue)     { vQueueDelete(ml->stun_rx_queue);     ml->stun_rx_queue = NULL; }
     if (ml->coord_cmd_queue)   { vQueueDelete(ml->coord_cmd_queue);   ml->coord_cmd_queue = NULL; }
+    if (ml->setdns.lock) { vSemaphoreDelete(ml->setdns.lock); ml->setdns.lock = NULL; }
+    if (ml->setdns.done) { vSemaphoreDelete(ml->setdns.done); ml->setdns.done = NULL; }
     if (ml->peer_update_queue) { vQueueDelete(ml->peer_update_queue); ml->peer_update_queue = NULL; }
     if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
     if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
@@ -624,6 +626,8 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->coord_cmd_queue = xQueueCreate(ML_COORD_CMD_QUEUE_DEPTH, sizeof(ml_coord_cmd_t));
     ml->peer_update_queue = xQueueCreate(ML_PEER_UPDATE_QUEUE_DEPTH, sizeof(ml_peer_update_t *));
     ml->wg_wake = xSemaphoreCreateBinary();
+    ml->setdns.lock = xSemaphoreCreateMutex();
+    ml->setdns.done = xSemaphoreCreateBinary();
 
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
         !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
@@ -1146,4 +1150,34 @@ uint32_t microlink_resolve(const microlink_t *ml, const char *hostname) {
     }
 
     return 0;  /* Not found */
+}
+
+esp_err_t microlink_get_cert_domain(microlink_t *ml, char *buf, size_t len) {
+    if (!ml || !buf || len == 0) return ESP_ERR_INVALID_ARG;
+    if (ml->cert_domain[0] == '\0') return ESP_ERR_NOT_FOUND;
+    if (strlcpy(buf, ml->cert_domain, len) >= len) return ESP_ERR_INVALID_SIZE;
+    return ESP_OK;
+}
+
+esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *value,
+                                uint32_t timeout_ms) {
+    if (!ml || !name || !value || !ml->setdns.lock || !ml->setdns.done) return ESP_ERR_INVALID_ARG;
+    if (strlen(name) >= sizeof(ml->setdns.name) || strlen(value) >= sizeof(ml->setdns.value))
+        return ESP_ERR_INVALID_SIZE;
+    if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(ml->setdns.lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) return ESP_ERR_TIMEOUT;
+    xSemaphoreTake(ml->setdns.done, 0);          /* drop a stale give */
+    strlcpy(ml->setdns.name, name, sizeof(ml->setdns.name));
+    strlcpy(ml->setdns.value, value, sizeof(ml->setdns.value));
+    ml->setdns.status = -1;
+    ml->setdns.pending = true;                   /* coord sends it on its next pass */
+    esp_err_t ret;
+    if (xSemaphoreTake(ml->setdns.done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        ml->setdns.pending = false;
+        ret = ESP_ERR_TIMEOUT;
+    } else {
+        ret = ml->setdns.status == 200 ? ESP_OK : ESP_FAIL;
+    }
+    xSemaphoreGive(ml->setdns.lock);
+    return ret;
 }

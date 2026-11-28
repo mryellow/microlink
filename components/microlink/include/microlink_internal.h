@@ -557,6 +557,18 @@ struct microlink_s {
     ml_coord_state_t coord_st;          /* Owned exclusively by coord task */
     uint32_t h2_next_stream_id;         /* Next H2 stream ID for endpoint updates (odd, starts at 7) */
 
+    /* ACME dns-01 support (microlink_set_dns_txt / microlink_get_cert_domain) */
+    char cert_domain[256];              /* first of the netmap's DNSConfig.CertDomains; "" if none */
+    struct {
+        SemaphoreHandle_t lock;         /* one caller at a time */
+        SemaphoreHandle_t done;         /* given by coord when the request's stream ends */
+        char name[256];
+        char value[128];
+        volatile bool pending;          /* set by the caller, cleared by coord once sent */
+        uint32_t sid;                   /* H2 stream carrying the request; 0 = none in flight */
+        volatile int status;            /* 200, or -1 for any other status / reset */
+    } setdns;
+
     /* WireGuard netif (owned exclusively by wg_mgr task) */
     void *wg_netif;
 

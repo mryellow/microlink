@@ -215,6 +215,22 @@ bool microlink_is_connected(const microlink_t *ml);
 uint32_t microlink_get_vpn_ip(const microlink_t *ml);
 
 /**
+ * Copy the first of the netmap's DNSConfig.CertDomains (e.g. "dev.tailnet.ts.net"), the name
+ * the control plane will publish an ACME dns-01 TXT record for. ESP_ERR_NOT_FOUND until the
+ * netmap carries one (the tailnet needs MagicDNS and HTTPS certificates turned on).
+ */
+esp_err_t microlink_get_cert_domain(microlink_t *ml, char *buf, size_t len);
+
+/**
+ * Ask the control plane to publish a DNS TXT record (POST /machine/set-dns), as the official
+ * client does for an ACME dns-01 challenge. name is "_acme-challenge.<cert domain>". Blocks
+ * until the control plane answers or timeout_ms passes: ESP_OK on HTTP 200, ESP_FAIL on any
+ * other answer, ESP_ERR_TIMEOUT, or ESP_ERR_INVALID_STATE when not connected.
+ */
+esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *value,
+                                uint32_t timeout_ms);
+
+/**
  * @brief Get the login URL of a pending interactive login
  *
  * Without an auth key (auth_key NULL or ""), the control plane answers the
