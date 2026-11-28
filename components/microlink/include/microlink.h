@@ -225,7 +225,10 @@ esp_err_t microlink_get_cert_domain(microlink_t *ml, char *buf, size_t len);
  * Ask the control plane to publish a DNS TXT record (POST /machine/set-dns), as the official
  * client does for an ACME dns-01 challenge. name is "_acme-challenge.<cert domain>". Blocks
  * until the control plane answers or timeout_ms passes: ESP_OK on HTTP 200, ESP_FAIL on any
- * other answer, ESP_ERR_TIMEOUT, or ESP_ERR_INVALID_STATE when not connected.
+ * other answer or when the connection drops, ESP_ERR_TIMEOUT, or ESP_ERR_INVALID_STATE when not
+ * connected to the control plane. A request still in flight when the wait times out is cancelled.
+ * Not callable from the state callback, which runs on the coordination task that does the work
+ * (ESP_ERR_INVALID_STATE).
  */
 esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *value,
                                 uint32_t timeout_ms);

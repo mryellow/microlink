@@ -165,13 +165,25 @@ static int coord_raw_recv(microlink_t *ml, uint8_t *buf, size_t len) {
 }
 
 /* Close the coord connection (TLS session first, then the socket) */
-static void setdns_finish(microlink_t *ml);
+static void setdns_finish(microlink_t *ml, uint32_t req, int status);
+
+/* The connection is gone: stop accepting set-dns requests and fail the one in flight and any
+ * queued (the in-flight one first: it is the older). */
+static void setdns_close(microlink_t *ml) {
+    if (ml->setdns.sid != 0) {
+        ml->setdns.sid = 0;
+        setdns_finish(ml, ml->setdns.sent, -1);
+    }
+    taskENTER_CRITICAL(&ml->acme_mux);
+    ml->setdns.open = false;
+    uint32_t queued = ml->setdns.queued;
+    ml->setdns.queued = 0;
+    taskEXIT_CRITICAL(&ml->acme_mux);
+    if (queued) setdns_finish(ml, queued, -1);
+}
 
 static void coord_close_conn(microlink_t *ml) {
-    if (ml->setdns.sid != 0) {           /* a set-dns in flight has no answer now */
-        ml->setdns.status = -1;
-        setdns_finish(ml);
-    }
+    setdns_close(ml);
 #ifdef CONFIG_ML_CTRL_TLS
     ml_coord_tls_free(ml);
 #endif
@@ -1861,14 +1873,18 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
  * do_fetch_peers). */
 /* DNSConfig.CertDomains: the names the control plane publishes ACME dns-01 TXT records for.
  * Only the first is kept (a node has one). Absent from an update = unchanged. */
-static void parse_cert_domains(microlink_t *ml, cJSON *map_json) {
+/* full: a full netmap, where no DNSConfig means none. A streamed message without DNSConfig
+ * leaves it unchanged; one with DNSConfig replaces it. */
+static void parse_cert_domains(microlink_t *ml, cJSON *map_json, bool full) {
     cJSON *dns = cJSON_GetObjectItem(map_json, "DNSConfig");
+    if (!dns && !full) return;
     cJSON *cd = dns ? cJSON_GetObjectItem(dns, "CertDomains") : NULL;
-    if (!cJSON_IsArray(cd)) return;
-    cJSON *first = cJSON_GetArrayItem(cd, 0);
+    cJSON *first = cJSON_IsArray(cd) ? cJSON_GetArrayItem(cd, 0) : NULL;
     const char *d = cJSON_IsString(first) ? first->valuestring : "";
-    if (strcmp(d, ml->cert_domain) != 0) {
+    if (strcmp(d, ml->cert_domain) != 0) {   /* coord is the only writer */
+        taskENTER_CRITICAL(&ml->acme_mux);
         strlcpy(ml->cert_domain, d, sizeof(ml->cert_domain));
+        taskEXIT_CRITICAL(&ml->acme_mux);
         ESP_LOGI(TAG, "Cert domain: %s", ml->cert_domain[0] ? ml->cert_domain : "(none)");
     }
 }
@@ -2359,7 +2375,7 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
 
     /* Extract self-node info */
     parse_self_node_from_map(ml, map_json);
-    parse_cert_domains(ml, map_json);
+    parse_cert_domains(ml, map_json, true);
 
     /* Parse peers */
     parse_peers_from_map_response(ml, map_json);
@@ -2544,7 +2560,7 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
         }
     }
 
-    parse_cert_domains(ml, update_json);
+    parse_cert_domains(ml, update_json, false);
     parse_peers_from_map_response(ml, update_json);
     ml_filter_update_from_map(update_json);
     ml_wg_mgr_wake(ml);
@@ -2590,6 +2606,7 @@ static int lp_read_frame(microlink_t *ml, ml_noise_state_t *noise) {
 
 typedef struct {
     uint32_t data_bytes;    /* DATA payload consumed, all streams (flow control) */
+    uint32_t stream5_bytes; /* of it, on stream 5 (stream-level window) */
     bool stream5_heard;     /* DATA on stream 5 */
     bool stream5_closed;    /* END_STREAM/RST_STREAM on 5, or GOAWAY */
 } lp_h2_result_t;
@@ -2623,20 +2640,22 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
                 if (f_flags & 0x08) o += 1;
                 if (f_flags & 0x20) o += 5;
                 while (o < f_len && (payload[o] & 0xE0) == 0x20) o++;  /* table size updates */
-                ml->setdns.status = (o < f_len && payload[o] == 0x88) ? 200 : -1;
+                ml->setdns.resp = (o < f_len && payload[o] == 0x88) ? 200 : -1;
                 ESP_LOGI(TAG, "set-dns answer: %s (first HPACK byte 0x%02x)",
-                         ml->setdns.status == 200 ? "200" : "not 200",
+                         ml->setdns.resp == 200 ? "200" : "not 200",
                          o < f_len ? payload[o] : 0);
             } else if (f_type == 0x00) {
                 r->data_bytes += f_len;   /* flow control counts every stream */
-                if (f_len > 0 && ml->setdns.status != 200)
+                if (f_len > 0 && ml->setdns.resp != 200)
                     ESP_LOGW(TAG, "set-dns error body: %.*s", (int)(f_len > 200 ? 200 : f_len),
                              (const char *)payload);
             } else if (f_type == 0x03) {
-                ml->setdns.status = -1;
+                ml->setdns.resp = -1;
             }
-            if (f_type == 0x03 || ((f_type == 0x00 || f_type == 0x01) && (f_flags & 0x01)))
-                setdns_finish(ml);
+            if (f_type == 0x03 || ((f_type == 0x00 || f_type == 0x01) && (f_flags & 0x01))) {
+                ml->setdns.sid = 0;
+                setdns_finish(ml, ml->setdns.sent, ml->setdns.resp);
+            }
             pos += 9 + f_len;
             continue;
         }
@@ -2645,6 +2664,7 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
             r->data_bytes += f_len;
             if (f_stream == 5) {
                 r->stream5_heard = true;
+                r->stream5_bytes += f_len;
                 if (f_len > 0) {
                     size_t need = ml->coord_st.lp.msg_len + f_len + 1;
                     if (need > (size_t)ML_JSON_BUFFER_SIZE ||
@@ -2733,13 +2753,14 @@ static int lp_drain_messages(microlink_t *ml) {
     return 0;
 }
 
+/* bytes: DATA consumed on every stream (connection window); stream5: of it, on stream 5 */
 static void lp_send_window_update(microlink_t *ml, ml_noise_state_t *noise,
-                                  uint32_t bytes, bool stream5) {
+                                  uint32_t bytes, uint32_t stream5) {
     if (bytes == 0) return;
     uint8_t wu_buf[26];  /* 2 WINDOW_UPDATE frames: 13 bytes each */
     int wu_len = ml_h2_build_window_update(wu_buf, 13, 0, bytes);
-    if (stream5) {
-        wu_len += ml_h2_build_window_update(wu_buf + wu_len, 13, 5, bytes);
+    if (stream5 > 0) {
+        wu_len += ml_h2_build_window_update(wu_buf + wu_len, 13, 5, stream5);
     }
     if (wu_len > 0) noise_send(ml, noise, wu_buf, wu_len);
 }
@@ -2830,7 +2851,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
          * level + stream 5) so the server never stalls sending (same
          * pattern as do_fetch_peers). */
         if (window_consumed >= 32768) {
-            lp_send_window_update(ml, noise, window_consumed, true);
+            lp_send_window_update(ml, noise, window_consumed, window_consumed);
             window_consumed = 0;
         }
     }
@@ -2841,7 +2862,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     /* Replenish the remaining flow control. Stream 5 stays open (the
      * long-poll continues), so always replenish the stream level as well,
      * not just the connection level. */
-    lp_send_window_update(ml, noise, window_consumed, true);
+    lp_send_window_update(ml, noise, window_consumed, window_consumed);
 
     if (!msg_complete) {
         ESP_LOGW(TAG, "Initial netmap not received (got %d bytes, stream %s)",
@@ -2885,7 +2906,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
      * reliably parsed here). */
     log_map_health(map_json);
     parse_self_node_from_map(ml, map_json);
-    parse_cert_domains(ml, map_json);
+    parse_cert_domains(ml, map_json, true);
     parse_peers_from_map_response(ml, map_json);
     ml_filter_update_from_map(map_json);
     ml_wg_mgr_wake(ml);
@@ -3000,7 +3021,8 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
 
 /* POST /machine/set-dns (tailcfg.SetDNSRequest) on a new stream. The answer's status is
  * read by lp_consume_h2(), which gives setdns.done when the stream ends. */
-static int do_send_set_dns(microlink_t *ml, ml_noise_state_t *noise) {
+static int do_send_set_dns(microlink_t *ml, ml_noise_state_t *noise, uint32_t req,
+                           const char *name, const char *value) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
     cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
@@ -3008,9 +3030,9 @@ static int do_send_set_dns(microlink_t *ml, ml_noise_state_t *noise) {
     bytes_to_hex(ml->wg_public_key, 32, key_hex);
     snprintf(key_str, sizeof(key_str), "nodekey:%s", key_hex);
     cJSON_AddStringToObject(root, "NodeKey", key_str);
-    cJSON_AddStringToObject(root, "Name", ml->setdns.name);
+    cJSON_AddStringToObject(root, "Name", name);
     cJSON_AddStringToObject(root, "Type", "TXT");
-    cJSON_AddStringToObject(root, "Value", ml->setdns.value);
+    cJSON_AddStringToObject(root, "Value", value);
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json_str) return -1;
@@ -3028,18 +3050,23 @@ static int do_send_set_dns(microlink_t *ml, ml_noise_state_t *noise) {
                                                    (uint8_t *)json_str, json_len, sid, true);
     free(json_str);
     if (dl < 0) { free(h2_buf); return -1; }
-    ml->setdns.status = -1;
+    ml->setdns.resp = -1;
+    ml->setdns.sent = req;
     ml->setdns.sid = sid;
     int r = noise_send(ml, noise, h2_buf, pos + dl);
     free(h2_buf);
     if (r < 0) { ml->setdns.sid = 0; return -1; }
-    ESP_LOGI(TAG, "set-dns %s sent on H2 stream %lu", ml->setdns.name, (unsigned long)sid);
+    ESP_LOGI(TAG, "set-dns %s sent on H2 stream %lu", name, (unsigned long)sid);
     return 0;
 }
 
-static void setdns_finish(microlink_t *ml) {
-    ml->setdns.sid = 0;
-    if (ml->setdns.done) xSemaphoreGive(ml->setdns.done);
+/* Record request req's result and wake the caller; a caller that gave up on req ignores it. */
+static void setdns_finish(microlink_t *ml, uint32_t req, int status) {
+    taskENTER_CRITICAL(&ml->acme_mux);
+    ml->setdns.finished = req;
+    ml->setdns.status = status;
+    taskEXIT_CRITICAL(&ml->acme_mux);
+    xSemaphoreGive(ml->setdns.done);
 }
 
 static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
@@ -3069,7 +3096,7 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
     if (lp_consume_h2(ml, noise, &h2) < 0) return -1;
 
     /* Replenish HTTP/2 flow control (connection + stream level). */
-    lp_send_window_update(ml, noise, h2.data_bytes, h2.stream5_heard);
+    lp_send_window_update(ml, noise, h2.data_bytes, h2.stream5_bytes);
 
     /* Extract complete length-prefixed MapResponse messages. */
     if (lp_drain_messages(ml) < 0) return -1;
@@ -3345,6 +3372,9 @@ void ml_coord_task(void *arg) {
             }
 
             state = COORD_LONG_POLL;
+            taskENTER_CRITICAL(&ml->acme_mux);
+            ml->setdns.open = true;          /* before CONNECTED is visible to callers */
+            taskEXIT_CRITICAL(&ml->acme_mux);
             ml->state = ML_STATE_CONNECTED;
             reconnect_attempts = 0;
             ml_ota_confirm();
@@ -3575,12 +3605,32 @@ void ml_coord_task(void *arg) {
                     }
                 }
 
-                if (ml->setdns.pending && ml->setdns.sid == 0) {
-                    ml->setdns.pending = false;
-                    if (do_send_set_dns(ml, &noise) < 0) {
-                        ml->setdns.status = -1;
-                        setdns_finish(ml);
+                if (ml->setdns.sid != 0) {
+                    taskENTER_CRITICAL(&ml->acme_mux);
+                    bool gave_up = ml->setdns.cancel == ml->setdns.sent;
+                    taskEXIT_CRITICAL(&ml->acme_mux);
+                    if (gave_up) {   /* RST_STREAM (CANCEL) so the next request can go */
+                        uint32_t sid = ml->setdns.sid;
+                        uint8_t rst[13] = { 0, 0, 4, 0x03, 0, (sid >> 24) & 0x7F, (sid >> 16) & 0xFF,
+                                            (sid >> 8) & 0xFF, sid & 0xFF, 0, 0, 0, 0x08 };
+                        noise_send(ml, &noise, rst, sizeof(rst));
+                        ESP_LOGW(TAG, "set-dns on H2 stream %lu cancelled", (unsigned long)sid);
+                        ml->setdns.sid = 0;
+                        setdns_finish(ml, ml->setdns.sent, -1);
                     }
+                }
+                if (ml->setdns.sid == 0) {
+                    char sd_name[sizeof(ml->setdns.name)], sd_value[sizeof(ml->setdns.value)];
+                    taskENTER_CRITICAL(&ml->acme_mux);
+                    uint32_t req = ml->setdns.queued;
+                    if (req) {
+                        memcpy(sd_name, ml->setdns.name, sizeof(sd_name));
+                        memcpy(sd_value, ml->setdns.value, sizeof(sd_value));
+                        ml->setdns.queued = 0;
+                    }
+                    taskEXIT_CRITICAL(&ml->acme_mux);
+                    if (req && do_send_set_dns(ml, &noise, req, sd_name, sd_value) < 0)
+                        setdns_finish(ml, req, -1);
                 }
 
                 /* Poll for streaming MapResponse updates */
@@ -3599,6 +3649,7 @@ void ml_coord_task(void *arg) {
 
         case COORD_RECONNECTING:
             {
+                setdns_close(ml);   /* now, not after the backoff */
                 uint32_t backoff_ms = 1000 << (reconnect_attempts > 4 ? 4 : reconnect_attempts);
                 if (backoff_ms > ML_CTRL_BACKOFF_MAX_MS) backoff_ms = ML_CTRL_BACKOFF_MAX_MS;
 

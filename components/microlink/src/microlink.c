@@ -628,10 +628,11 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->wg_wake = xSemaphoreCreateBinary();
     ml->setdns.lock = xSemaphoreCreateMutex();
     ml->setdns.done = xSemaphoreCreateBinary();
+    portMUX_INITIALIZE(&ml->acme_mux);
 
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
         !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
-        !ml->wg_wake) {
+        !ml->wg_wake || !ml->setdns.lock || !ml->setdns.done) {
         ESP_LOGE(TAG, "Failed to create queues");
         ml_release(ml);
         return NULL;
@@ -1154,9 +1155,11 @@ uint32_t microlink_resolve(const microlink_t *ml, const char *hostname) {
 
 esp_err_t microlink_get_cert_domain(microlink_t *ml, char *buf, size_t len) {
     if (!ml || !buf || len == 0) return ESP_ERR_INVALID_ARG;
-    if (ml->cert_domain[0] == '\0') return ESP_ERR_NOT_FOUND;
-    if (strlcpy(buf, ml->cert_domain, len) >= len) return ESP_ERR_INVALID_SIZE;
-    return ESP_OK;
+    taskENTER_CRITICAL(&ml->acme_mux);
+    size_t n = strlcpy(buf, ml->cert_domain, len);
+    taskEXIT_CRITICAL(&ml->acme_mux);
+    if (n == 0) return ESP_ERR_NOT_FOUND;
+    return n >= len ? ESP_ERR_INVALID_SIZE : ESP_OK;
 }
 
 esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *value,
@@ -1164,19 +1167,35 @@ esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *v
     if (!ml || !name || !value || !ml->setdns.lock || !ml->setdns.done) return ESP_ERR_INVALID_ARG;
     if (strlen(name) >= sizeof(ml->setdns.name) || strlen(value) >= sizeof(ml->setdns.value))
         return ESP_ERR_INVALID_SIZE;
-    if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
-    if (xSemaphoreTake(ml->setdns.lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) return ESP_ERR_TIMEOUT;
-    xSemaphoreTake(ml->setdns.done, 0);          /* drop a stale give */
+    if (xTaskGetCurrentTaskHandle() == ml->coord_task) return ESP_ERR_INVALID_STATE;
+    TickType_t start = xTaskGetTickCount(), wait = pdMS_TO_TICKS(timeout_ms);
+    if (xSemaphoreTake(ml->setdns.lock, wait) != pdTRUE) return ESP_ERR_TIMEOUT;
+    taskENTER_CRITICAL(&ml->acme_mux);
+    if (!ml->setdns.open) {
+        taskEXIT_CRITICAL(&ml->acme_mux);
+        xSemaphoreGive(ml->setdns.lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t seq = ++ml->setdns.seq;
+    if (seq == 0) seq = ++ml->setdns.seq;        /* 0 means "none" */
     strlcpy(ml->setdns.name, name, sizeof(ml->setdns.name));
     strlcpy(ml->setdns.value, value, sizeof(ml->setdns.value));
-    ml->setdns.status = -1;
-    ml->setdns.pending = true;                   /* coord sends it on its next pass */
-    esp_err_t ret;
-    if (xSemaphoreTake(ml->setdns.done, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
-        ml->setdns.pending = false;
-        ret = ESP_ERR_TIMEOUT;
-    } else {
-        ret = ml->setdns.status == 200 ? ESP_OK : ESP_FAIL;
+    ml->setdns.queued = seq;                     /* coord sends it on its next pass */
+    taskEXIT_CRITICAL(&ml->acme_mux);
+
+    /* done is given for every finished request, including one an earlier caller gave up on:
+     * only a finish carrying this request's number ends the wait. */
+    esp_err_t ret = ESP_ERR_TIMEOUT;
+    for (;;) {
+        TickType_t spent = xTaskGetTickCount() - start;
+        bool woke = spent < wait && xSemaphoreTake(ml->setdns.done, wait - spent) == pdTRUE;
+        taskENTER_CRITICAL(&ml->acme_mux);
+        bool mine = ml->setdns.finished == seq;
+        if (mine) ret = ml->setdns.status == 200 ? ESP_OK : ESP_FAIL;
+        else if (!woke && ml->setdns.queued == seq) ml->setdns.queued = 0;  /* never sent */
+        else if (!woke) ml->setdns.cancel = seq;                            /* in flight */
+        taskEXIT_CRITICAL(&ml->acme_mux);
+        if (mine || !woke) break;
     }
     xSemaphoreGive(ml->setdns.lock);
     return ret;

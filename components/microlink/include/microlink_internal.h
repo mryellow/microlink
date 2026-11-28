@@ -558,15 +558,24 @@ struct microlink_s {
     uint32_t h2_next_stream_id;         /* Next H2 stream ID for endpoint updates (odd, starts at 7) */
 
     /* ACME dns-01 support (microlink_set_dns_txt / microlink_get_cert_domain) */
+    portMUX_TYPE acme_mux;              /* guards cert_domain and the shared setdns fields */
     char cert_domain[256];              /* first of the netmap's DNSConfig.CertDomains; "" if none */
     struct {
         SemaphoreHandle_t lock;         /* one caller at a time */
-        SemaphoreHandle_t done;         /* given by coord when the request's stream ends */
+        SemaphoreHandle_t done;         /* given by coord each time a request finishes */
+        /* Shared, under acme_mux */
         char name[256];
         char value[128];
-        volatile bool pending;          /* set by the caller, cleared by coord once sent */
-        uint32_t sid;                   /* H2 stream carrying the request; 0 = none in flight */
-        volatile int status;            /* 200, or -1 for any other status / reset */
+        bool open;                      /* coord accepts requests: from long-poll start to its end */
+        uint32_t seq;                   /* last request number handed out */
+        uint32_t queued;                /* request waiting to be sent; 0 = none */
+        uint32_t cancel;                /* request whose caller gave up while it was in flight */
+        uint32_t finished;              /* last request finished, and its result: */
+        int status;                     /* 200, or -1 for any other status, reset or disconnect */
+        /* Coord task only */
+        uint32_t sent;                  /* request carried by stream sid */
+        uint32_t sid;                   /* H2 stream in flight; 0 = none */
+        int resp;                       /* status read from that stream so far */
     } setdns;
 
     /* WireGuard netif (owned exclusively by wg_mgr task) */
