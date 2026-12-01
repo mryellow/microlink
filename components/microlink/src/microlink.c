@@ -129,34 +129,42 @@ static void *cjson_psram_malloc(size_t size) {
  * Factory Reset
  * ========================================================================== */
 
-esp_err_t microlink_factory_reset(void) {
-    esp_err_t err;
-
-    /* Erase key namespace */
+/* Erases every key of one namespace and commits. A namespace that was never
+ * written has nothing to erase. Any other failure is returned, so that the
+ * caller knows the old values may still be there. */
+static esp_err_t erase_namespace(const char *ns) {
     nvs_handle_t nvs;
-    err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        nvs_erase_all(nvs);
-        nvs_commit(nvs);
-        nvs_close(nvs);
-        ESP_LOGI(TAG, "Factory reset: keys erased");
+    esp_err_t err = nvs_open(ns, NVS_READWRITE, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Factory reset: open %s: %s", ns, esp_err_to_name(err));
+        return err;
     }
+    err = nvs_erase_all(nvs);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Factory reset: erase %s: %s", ns, esp_err_to_name(err));
+    }
+    return err;
+}
 
-    /* Erase runtime settings set via the config UI (auth key, WiFi list,
+esp_err_t microlink_factory_reset(void) {
+    /* Key namespace */
+    esp_err_t err = erase_namespace(NVS_NAMESPACE);
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "Factory reset: keys erased");
+
+    /* Runtime settings set via the config UI (auth key, WiFi list,
      * APN/PPP credentials, control host, UI password). These override
      * Kconfig, so leaving them would let planted values survive a reset. */
-    err = nvs_open("ml_config", NVS_READWRITE, &nvs);
-    if (err == ESP_OK) {
-        nvs_erase_all(nvs);
-        nvs_commit(nvs);
-        nvs_close(nvs);
-        ESP_LOGI(TAG, "Factory reset: runtime settings erased");
-    }
+    err = erase_namespace("ml_config");
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "Factory reset: runtime settings erased");
 
-    /* Erase cached peers */
-    ml_peer_nvs_init();
-    ml_peer_nvs_clear();
-    ml_peer_nvs_deinit();
+    /* Cached peers */
+    err = erase_namespace("ml_peers");
+    if (err != ESP_OK) return err;
 
     ESP_LOGI(TAG, "Factory reset complete");
     return ESP_OK;
@@ -1007,6 +1015,10 @@ bool ml_lan_ipv4(uint32_t *ip_out) {
 
 uint32_t microlink_get_vpn_ip(const microlink_t *ml) {
     return ml ? ml->vpn_ip : 0;
+}
+
+uint8_t microlink_get_netif_index(const microlink_t *ml) {
+    return ml ? __atomic_load_n(&ml->wg_netif_index, __ATOMIC_ACQUIRE) : 0;
 }
 
 int microlink_get_peer_count(const microlink_t *ml) {

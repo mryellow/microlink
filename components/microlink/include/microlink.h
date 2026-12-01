@@ -120,10 +120,14 @@ typedef void (*microlink_data_cb_t)(microlink_t *ml, uint32_t src_ip, const uint
 
 /**
  * @brief Factory reset — erase all stored keys and cached peers
- * @return ESP_OK on success
+ * @return ESP_OK once every namespace below is erased and committed; the
+ *         error of the first nvs_open, nvs_erase_all or nvs_commit that
+ *         failed otherwise, in which case the keys may still be stored
  *
- * Must be called BEFORE microlink_init(). Erases:
+ * Must be called BEFORE microlink_init(). Erases, in this order, stopping at
+ * the first failure:
  * - Machine key, WireGuard key, DISCO key (NVS namespace "microlink")
+ * - Runtime settings of the config UI (NVS namespace "ml_config")
  * - Cached peer data (NVS namespace "ml_peers")
  * After reset, next microlink_init() will generate fresh keys.
  */
@@ -213,6 +217,18 @@ bool microlink_is_connected(const microlink_t *ml);
  * @return VPN IP in host byte order, 0 if not yet assigned
  */
 uint32_t microlink_get_vpn_ip(const microlink_t *ml);
+
+/**
+ * @brief lwIP interface index of the WireGuard netif
+ * @return netif_get_index() of the tailnet interface while it is up (its
+ *         number is one no other netif in netif_list has, so the index names
+ *         it alone), 0 when there is none
+ *
+ * For binding a socket to the tailnet interface: if_indextoname() gives the
+ * name SO_BINDTODEVICE (or esp_http_server's if_name) takes. A bound
+ * listening socket then takes only connections that arrive through it.
+ */
+uint8_t microlink_get_netif_index(const microlink_t *ml);
 
 /**
  * Copy the first of the netmap's DNSConfig.CertDomains (e.g. "dev.tailnet.ts.net"), the name

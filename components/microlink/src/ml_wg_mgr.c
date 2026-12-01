@@ -341,8 +341,26 @@ typedef struct {
     uint8_t ip6addr[16];
 } wg_netif_up_ctx_t;
 
+/* A netif number no netif in netif_list has, as netif_add() gives one: the
+ * interface index (num + 1) is what SO_BINDTODEVICE, if_nametoindex() and a
+ * bound listening PCB compare, so it must not be another interface's. calloc
+ * left num 0, which is often the Wi-Fi station's. Later netif_add() calls
+ * skip a number in use, so ours stays unique while it is linked. lwIP keeps
+ * at most 255 netifs, so a free number in [0, 254] exists. */
+static u8_t wg_netif_free_num(void) {
+    for (int n = 0; n < 255; n++) {
+        struct netif *it;
+        for (it = netif_list; it != NULL; it = it->next) {
+            if (it->num == n) break;
+        }
+        if (it == NULL) return (u8_t)n;
+    }
+    return 254;
+}
+
 static void wg_netif_bring_up_in_tcpip(void *arg) {
     wg_netif_up_ctx_t *ctx = (wg_netif_up_ctx_t *)arg;
+    ctx->netif->num = wg_netif_free_num();
     ctx->netif->next = netif_list;
     netif_list = ctx->netif;
     netif_set_up(ctx->netif);
@@ -465,6 +483,7 @@ static void wg_teardown_interface(microlink_t *ml) {
          * netif can't be taken out of lwIP either. Unpublish it and leak
          * the netif and device rather than free what lwIP may still use. */
         ml->wg_netif = NULL;
+        __atomic_store_n(&ml->wg_netif_index, 0, __ATOMIC_RELEASE);
         ESP_LOGE(TAG, "Zero-copy PCB still live; leaking the WG netif and device");
         wg_abandon_netif(netif);
         return;
@@ -472,6 +491,7 @@ static void wg_teardown_interface(microlink_t *ml) {
 #endif
     /* Unpublish before teardown, not after the free. */
     ml->wg_netif = NULL;
+    __atomic_store_n(&ml->wg_netif_index, 0, __ATOMIC_RELEASE);
 
     ML_HEAP_TRACE("wg_mgr: netif teardown begin");
     StaticSemaphore_t done_buf;
@@ -723,6 +743,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
 #endif
 
     ml->wg_netif = netif;
+    __atomic_store_n(&ml->wg_netif_index, (uint8_t)netif_get_index(netif), __ATOMIC_RELEASE);
 
     /* Verify WG device public key matches our expected key */
     {

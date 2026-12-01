@@ -580,6 +580,10 @@ struct microlink_s {
 
     /* WireGuard netif (owned exclusively by wg_mgr task) */
     void *wg_netif;
+    /* Its lwIP interface index (netif num + 1) while it is linked into
+     * netif_list, 0 otherwise: written by wg_mgr with atomic stores, read by
+     * microlink_get_netif_index() from any task. */
+    uint8_t wg_netif_index;
 
     /* Peers (owned exclusively by wg_mgr task) */
     ml_peer_t peers[ML_MAX_PEERS];
