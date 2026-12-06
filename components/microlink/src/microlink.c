@@ -345,6 +345,11 @@ static void ml_release(microlink_t *ml) {
     if (ml->coord_cmd_queue)   { vQueueDelete(ml->coord_cmd_queue);   ml->coord_cmd_queue = NULL; }
     if (ml->setdns.lock) { vSemaphoreDelete(ml->setdns.lock); ml->setdns.lock = NULL; }
     if (ml->setdns.done) { vSemaphoreDelete(ml->setdns.done); ml->setdns.done = NULL; }
+    if (ml->derp_map_lock) { vSemaphoreDelete(ml->derp_map_lock); ml->derp_map_lock = NULL; }
+    free(ml->derp_regions);   /* no task runs: nothing holds the map */
+    free(ml->derp_nodes);
+    ml->derp_regions = NULL;
+    ml->derp_nodes = NULL;
     if (ml->peer_update_queue) { vQueueDelete(ml->peer_update_queue); ml->peer_update_queue = NULL; }
     if (ml->wg_wake)           { vSemaphoreDelete(ml->wg_wake);       ml->wg_wake = NULL; }
     if (ml->derp_wake_fd >= 0) { close(ml->derp_wake_fd);             ml->derp_wake_fd = -1; }
@@ -636,11 +641,12 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->wg_wake = xSemaphoreCreateBinary();
     ml->setdns.lock = xSemaphoreCreateMutex();
     ml->setdns.done = xSemaphoreCreateBinary();
+    ml->derp_map_lock = xSemaphoreCreateMutex();
     portMUX_INITIALIZE(&ml->acme_mux);
 
     if (!ml->derp_tx_queue || !ml->disco_rx_queue || !ml->wg_rx_queue ||
         !ml->stun_rx_queue || !ml->coord_cmd_queue || !ml->peer_update_queue ||
-        !ml->wg_wake || !ml->setdns.lock || !ml->setdns.done) {
+        !ml->wg_wake || !ml->setdns.lock || !ml->setdns.done || !ml->derp_map_lock) {
         ESP_LOGE(TAG, "Failed to create queues");
         ml_release(ml);
         return NULL;
@@ -648,6 +654,24 @@ microlink_t *microlink_init(const microlink_config_t *config) {
 
     ESP_LOGI(TAG, "MicroLink v2 initialized (max_peers=%d)", ml->config.max_peers);
     return ml;
+}
+
+static void derp_map_lock(void *ctx) {
+    xSemaphoreTake(((microlink_t *)ctx)->derp_map_lock, portMAX_DELAY);
+}
+
+static void derp_map_unlock(void *ctx) {
+    xSemaphoreGive(((microlink_t *)ctx)->derp_map_lock);
+}
+
+ml_derp_map_t ml_derp_map(microlink_t *ml) {
+    return (ml_derp_map_t){
+        .regions = &ml->derp_regions,
+        .nodes = &ml->derp_nodes,
+        .count = &ml->derp_region_count,
+        .home = &ml->derp_home_region,
+        .lock = { .ctx = ml, .lock = derp_map_lock, .unlock = derp_map_unlock },
+    };
 }
 
 esp_err_t microlink_start(microlink_t *ml) {
@@ -672,6 +696,11 @@ esp_err_t microlink_start(microlink_t *ml) {
      * COORD_REGISTERED/WG_READY/DERP_* bits would skip startup steps. */
     xEventGroupClearBits(ml->events, ML_EVT_ALL_BITS);
     ml->started = true;
+
+    /* Each run starts with neither a DERP region list nor a home region:
+     * its DERP attempts take both from its own maps (ml_derp_link.h). */
+    ml_derp_map_t derp_map = ml_derp_map(ml);
+    ml_derp_map_clear(&derp_map);
 
     /* First boot of an OTA-updated firmware: arm its rollback timer */
     ml_ota_check_pending();

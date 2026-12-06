@@ -152,6 +152,9 @@ esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
     const char *primary_host = ML_STUN_PRIMARY_HOST;
     uint16_t primary_port = ML_STUN_PRIMARY_PORT;
 
+    /* Read without the DERP map's lock: the coordination task calls this, and
+     * only it changes the map (ml_derp_map_commit_json), so no change runs
+     * between this read and the use of primary_host below. */
     if (ml->derp_region_count > 0) {
         /* Find home region (derp_home_region) or fallback to first region */
         uint16_t target_region = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;

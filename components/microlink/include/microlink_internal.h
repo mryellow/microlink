@@ -16,6 +16,7 @@
 #pragma once
 
 #include "microlink.h"
+#include "ml_derp_link.h"
 #include "ml_config_httpd.h"
 #include "ml_routes.h"
 #include "sdkconfig.h"
@@ -115,9 +116,10 @@ extern "C" {
  * hardcoded, so a deployment relying on DERP-relayed traffic (e.g. a peer
  * behind CGNAT with no direct path) elsewhere in the world doesn't pay
  * needless latency relaying through Dallas - see ML_DERP_REGION's Kconfig
- * help text. ML_DERP_HOST/_PORT stay hardcoded: they're only a bootstrap
- * fallback used before the first DERPMap arrives (ml_derp.c's ml_derp_connect
- * uses the real per-region host from the parsed DERPMap once available). */
+ * help text. ML_DERP_PORT is the port of a DERP node whose map gives none.
+ * ML_DERP_HOST is not attempted: the DERP task asks for its connection only
+ * once the run's first map is read, and takes its nodes from the map alone
+ * (ml_derp_link.h); a node outside the map is one no peer has a route to. */
 #define ML_DERP_REGION          CONFIG_ML_DERP_REGION
 #define ML_DERP_HOST            "derp9e.tailscale.com"
 #define ML_DERP_PORT            443
@@ -385,29 +387,8 @@ typedef struct {
     uint64_t last_hs_kick_ms;
 } ml_peer_t;
 
-/* ============================================================================
- * DERP Map Types (parsed from MapResponse, used by coord + STUN)
- * ========================================================================== */
-
-#define ML_MAX_DERP_REGIONS     32
-#define ML_MAX_DERP_NODES       4
-
-typedef struct {
-    char hostname[64];
-    char ipv4[16];
-    char ipv6[46];
-    uint16_t stun_port;     /* 0 = default 3478 */
-    uint16_t derp_port;     /* 0 = default 443 */
-    bool stun_only;         /* true if node only serves STUN, not DERP */
-} ml_derp_node_t;
-
-typedef struct {
-    uint16_t region_id;
-    char code[8];           /* e.g. "dfw", "nyc", "sfo" */
-    ml_derp_node_t nodes[ML_MAX_DERP_NODES];
-    uint8_t node_count;
-    bool avoid;             /* true if region should be avoided */
-} ml_derp_region_t;
+/* DERP Map Types (ml_derp_node_t, ml_derp_region_t) are in ml_derp_link.h,
+ * with the DERP connection's rules that read them. */
 
 /* ============================================================================
  * Noise Protocol State (owned exclusively by coord task)
@@ -622,10 +603,14 @@ struct microlink_s {
     bool stun_nat_checked;          /* true if symmetric NAT check completed */
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
 
-    /* DERP map (parsed from MapResponse, owned by coord task) */
-    ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
-    uint8_t derp_region_count;
+    /* DERP map (parsed from MapResponse by the coord task). The regions
+     * and the home region change together, and the DERP task chooses its
+     * node, only under derp_map_lock (ml_derp_map, ml_derp_link.h). */
+    ml_derp_region_t *derp_regions;     /* derp_region_count of them */
+    ml_derp_node_t *derp_nodes;         /* every region's nodes */
+    uint16_t derp_region_count;
     uint16_t derp_home_region;      /* Our PreferredDERP region */
+    SemaphoreHandle_t derp_map_lock;
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
@@ -729,7 +714,8 @@ void ml_net_io_task(void *arg);
 
 /* ml_derp.c */
 void ml_derp_tx_task(void *arg);
-esp_err_t ml_derp_connect(microlink_t *ml);
+/* The run's DERP map with its lock (ml_derp_link.h). */
+ml_derp_map_t ml_derp_map(microlink_t *ml);
 void ml_derp_disconnect(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);

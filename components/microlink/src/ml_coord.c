@@ -1429,31 +1429,8 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
                 }
             }
         }
-        /* Parse self-node DERP region — try modern HomeDERP (int) first,
-         * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
-        cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
-        if (home_derp && cJSON_IsNumber(home_derp) && home_derp->valueint > 0) {
-            ml->derp_home_region = (uint16_t)home_derp->valueint;
-            ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
-        } else {
-            cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
-            if (self_derp && self_derp->valuestring) {
-                ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
-                const char *colon = strrchr(self_derp->valuestring, ':');
-                if (colon) {
-                    int region = atoi(colon + 1);
-                    if (region > 0) {
-                        ml->derp_home_region = (uint16_t)region;
-                        ESP_LOGI(TAG, "Home DERP region: %d (from server, legacy DERP)", region);
-                    }
-                }
-            }
-        }
-        /* Fallback: if server didn't assign a DERP region, use our configured default */
-        if (ml->derp_home_region == 0) {
-            ml->derp_home_region = ML_DERP_REGION;
-            ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
-        }
+        /* The home DERP region is not taken from the registration: a map
+         * that carries the device's own node sets it (commit_derp_map). */
         cJSON *self_key = cJSON_GetObjectItem(node, "Key");
         if (self_key && self_key->valuestring) {
             ESP_LOGI(TAG, "Self-Node Key (from server): %s", self_key->valuestring);
@@ -1910,31 +1887,8 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
             }
         }
     }
-    /* Parse self-node DERP region — try modern HomeDERP (int) first,
-     * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
-    cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
-    if (home_derp && cJSON_IsNumber(home_derp) && home_derp->valueint > 0) {
-        ml->derp_home_region = (uint16_t)home_derp->valueint;
-        ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
-    } else {
-        cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
-        if (self_derp && self_derp->valuestring) {
-            ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
-            const char *colon = strrchr(self_derp->valuestring, ':');
-            if (colon) {
-                int region = atoi(colon + 1);
-                if (region > 0) {
-                    ml->derp_home_region = (uint16_t)region;
-                    ESP_LOGI(TAG, "Home DERP region: %d (from server, legacy DERP)", region);
-                }
-            }
-        }
-    }
-    /* Fallback: if server didn't assign a DERP region, use our configured default */
-    if (ml->derp_home_region == 0) {
-        ml->derp_home_region = ML_DERP_REGION;
-        ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
-    }
+    /* The home DERP region is set with the map's regions, under the DERP
+     * map's lock (commit_derp_map). */
     cJSON *self_key = cJSON_GetObjectItem(node, "Key");
     if (self_key && self_key->valuestring) {
         ESP_LOGI(TAG, "Self-Node Key (server): %.40s...", self_key->valuestring);
@@ -1980,88 +1934,13 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     }
 }
 
-/* Shared parser that ingests the DERPMap (all regions and nodes) from a
- * MapResponse. Does nothing for MapResponses without a DERPMap (e.g.
- * incremental updates). Called from both the Stream=false one-shot fetch
- * and the streaming_map_fetch path (extracted from do_fetch_peers). */
-static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
-    cJSON *derp_map = cJSON_GetObjectItem(map_json, "DERPMap");
-    if (!derp_map) return;
-    cJSON *regions = cJSON_GetObjectItem(derp_map, "Regions");
-    if (!regions) return;
-
-    ml->derp_region_count = 0;
-    cJSON *region_obj;
-    cJSON_ArrayForEach(region_obj, regions) {
-        if (ml->derp_region_count >= ML_MAX_DERP_REGIONS) break;
-        ml_derp_region_t *r = &ml->derp_regions[ml->derp_region_count];
-        memset(r, 0, sizeof(*r));
-
-        cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
-        if (rid) r->region_id = (uint16_t)rid->valuedouble;
-
-        cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
-        if (rcode && rcode->valuestring) {
-            strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
-        }
-
-        cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
-        if (avoid && cJSON_IsTrue(avoid)) r->avoid = true;
-
-        /* Parse nodes */
-        cJSON *nodes = cJSON_GetObjectItem(region_obj, "Nodes");
-        if (nodes) {
-            cJSON *node_obj;
-            cJSON_ArrayForEach(node_obj, nodes) {
-                if (r->node_count >= ML_MAX_DERP_NODES) break;
-                ml_derp_node_t *n = &r->nodes[r->node_count];
-                memset(n, 0, sizeof(*n));
-
-                cJSON *hn = cJSON_GetObjectItem(node_obj, "HostName");
-                if (hn && hn->valuestring) {
-                    strncpy(n->hostname, hn->valuestring, sizeof(n->hostname) - 1);
-                }
-
-                cJSON *ip4 = cJSON_GetObjectItem(node_obj, "IPv4");
-                if (ip4 && ip4->valuestring) {
-                    strncpy(n->ipv4, ip4->valuestring, sizeof(n->ipv4) - 1);
-                }
-
-                cJSON *ip6 = cJSON_GetObjectItem(node_obj, "IPv6");
-                if (ip6 && ip6->valuestring) {
-                    strncpy(n->ipv6, ip6->valuestring, sizeof(n->ipv6) - 1);
-                }
-
-                cJSON *sp = cJSON_GetObjectItem(node_obj, "STUNPort");
-                if (sp) n->stun_port = (uint16_t)sp->valuedouble;
-
-                cJSON *dp = cJSON_GetObjectItem(node_obj, "DERPPort");
-                if (dp) n->derp_port = (uint16_t)dp->valuedouble;
-
-                cJSON *so = cJSON_GetObjectItem(node_obj, "STUNOnly");
-                if (so && cJSON_IsTrue(so)) n->stun_only = true;
-
-                r->node_count++;
-            }
-        }
-
-        ESP_LOGI(TAG, "  DERP region %d (%s): %d nodes%s",
-                 r->region_id, r->code, r->node_count,
-                 r->avoid ? " [avoid]" : "");
-        for (int ni = 0; ni < r->node_count; ni++) {
-            ESP_LOGI(TAG, "    node: %s (v4=%s v6=%s stun=%d derp=%d%s)",
-                     r->nodes[ni].hostname,
-                     r->nodes[ni].ipv4[0] ? r->nodes[ni].ipv4 : "-",
-                     r->nodes[ni].ipv6[0] ? r->nodes[ni].ipv6 : "-",
-                     r->nodes[ni].stun_port ? r->nodes[ni].stun_port : 3478,
-                     r->nodes[ni].derp_port ? r->nodes[ni].derp_port : 443,
-                     r->nodes[ni].stun_only ? " stun-only" : "");
-        }
-
-        ml->derp_region_count++;
-    }
-    ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
+/* A map's DERP part (ml_derp_link.h): its regions and home region,
+ * committed together under the DERP map's lock. */
+static void commit_derp_map(microlink_t *ml, cJSON *map_json) {
+    ml_derp_map_t m = ml_derp_map(ml);
+    ml_derp_map_commit_json(&m, map_json, ML_DERP_REGION);
 }
+
 
 /* MapResponse bodies are a 4-byte length (little-endian; big-endian also
  * accepted) followed by JSON. Never detect the JSON by looking for '{':
@@ -2382,8 +2261,8 @@ static int do_fetch_peers(microlink_t *ml, ml_noise_state_t *noise) {
     ml_filter_update_from_map(map_json);
     ml_wg_mgr_wake(ml);
 
-    /* Extract DERPMap if present — parse all regions and nodes */
-    parse_derp_map_from_map(ml, map_json);
+    /* Extract DERPMap and the home region if present */
+    commit_derp_map(ml, map_json);
 
     cJSON_Delete(map_json);
     free(resp_buf);
@@ -2565,10 +2444,8 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
     ml_filter_update_from_map(update_json);
     ml_wg_mgr_wake(ml);
 
-    /* With streaming_map_fetch, DERPMap updates also arrive on this stream. */
-    if (ml->config.streaming_map_fetch) {
-        parse_derp_map_from_map(ml, update_json);
-    }
+    /* A streamed map's DERPMap and home region, as a full map's. */
+    commit_derp_map(ml, update_json);
     cJSON_Delete(update_json);
 }
 
@@ -2910,7 +2787,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     parse_peers_from_map_response(ml, map_json);
     ml_filter_update_from_map(map_json);
     ml_wg_mgr_wake(ml);
-    parse_derp_map_from_map(ml, map_json);
+    commit_derp_map(ml, map_json);
     cJSON_Delete(map_json);
 
     /* Updates that arrived complete behind the netmap apply on top of it. */
@@ -3117,6 +2994,22 @@ static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
  * Coordination Task Main Loop
  * ========================================================================== */
 
+/* A change of the run's state by the long poll (ml_long_poll_pass): kept,
+ * the image confirmed at each entry into connected, and the host told. */
+static void long_poll_state_changed(void *ctx, microlink_state_t st) {
+    microlink_t *ml = (microlink_t *)ctx;
+    ml->state = st;
+    if (st == ML_STATE_CONNECTED) {
+        ml_ota_confirm();
+        ESP_LOGI(TAG, "Connected: the DERP connection is up");
+    } else {
+        ESP_LOGW(TAG, "Reconnecting: the DERP connection is down");
+    }
+    if (ml->state_cb) {
+        ml->state_cb(ml, st, ml->state_cb_data);
+    }
+}
+
 void ml_coord_task(void *arg) {
     microlink_t *ml = (microlink_t *)arg;
     ESP_LOGI(TAG, "Coord task started (Core %d)", xPortGetCoreID());
@@ -3167,6 +3060,16 @@ void ml_coord_task(void *arg) {
 
         /* DERP reconnect is now handled by the DERP I/O task itself.
          * The I/O task checks ML_EVT_DERP_RECONNECT directly. */
+
+        /* At each pass of the long poll: connected while the DERP task's
+         * event is set, reconnecting while it is clear, whatever the state
+         * was; before the long poll, nothing (ml_derp_link.h). */
+        {
+            microlink_state_t st = ml->state;
+            bool up = (xEventGroupGetBits(ml->events) & ML_EVT_DERP_CONNECTED) != 0;
+            (void)ml_long_poll_pass(state == COORD_LONG_POLL, up, &st, &reconnect_attempts,
+                                    long_poll_state_changed, ml);
+        }
 
         switch (state) {
         case COORD_IDLE:
@@ -3375,20 +3278,15 @@ void ml_coord_task(void *arg) {
             taskENTER_CRITICAL(&ml->acme_mux);
             ml->setdns.open = true;          /* before CONNECTED is visible to callers */
             taskEXIT_CRITICAL(&ml->acme_mux);
-            ml->state = ML_STATE_CONNECTED;
-            reconnect_attempts = 0;
-            ml_ota_confirm();
             last_activity_ms = ml_get_time_ms();
-
-            /* Notify app */
-            if (ml->state_cb) {
-                ml->state_cb(ml, ML_STATE_CONNECTED, ml->state_cb_data);
-            }
+            /* The run is connected only while its DERP connection is up: the
+             * long poll's passes set the state from the DERP task's event. */
             break;
 
         case COORD_LONG_POLL:
             {
                 uint64_t now = ml_get_time_ms();
+
 
                 /* Check control plane watchdog (120s) */
                 if (now - last_activity_ms > ml->t_ctrl_watchdog_ms) {

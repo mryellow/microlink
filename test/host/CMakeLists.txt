@@ -106,6 +106,21 @@ if(CJSON_DIR AND EXISTS "${CJSON_DIR}/cJSON.c")
   target_include_directories(test_filter PRIVATE ${ML_SRC}/include)
   target_link_libraries(test_filter PRIVATE cjson_host)
   add_test(NAME packet_filter COMMAND test_filter)
+  # A network map's DERP part, from map bodies as JSON.
+  add_executable(test_derp_map test_derp_map.c ${ML_SRC}/src/ml_derp_map_json.c
+                 ${ML_SRC}/src/ml_derp_link.c)
+  target_include_directories(test_derp_map PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include
+                             ${ML_SRC}/include)
+  target_link_libraries(test_derp_map PRIVATE cjson_host)
+  add_test(NAME derp_map COMMAND test_derp_map)
 else()
-  message(WARNING "cJSON not found (set CJSON_DIR or IDF_PATH); skipping packet filter tests")
+  message(WARNING "cJSON not found (set CJSON_DIR or IDF_PATH); skipping packet filter and DERP map tests")
 endif()
+
+# The DERP connection's rules (docs: ml_derp_link.h): the run's connected
+# state, the connection made and lost, its attempts and their nodes.
+add_executable(test_derp_link test_derp_link.c ${ML_SRC}/src/ml_derp_link.c)
+target_include_directories(test_derp_link PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include ${ML_SRC}/include)
+find_package(Threads REQUIRED)
+target_link_libraries(test_derp_link PRIVATE Threads::Threads)
+add_test(NAME derp_link COMMAND test_derp_link)
