@@ -230,6 +230,21 @@ uint32_t microlink_get_vpn_ip(const microlink_t *ml);
  */
 uint8_t microlink_get_netif_index(const microlink_t *ml);
 
+/** The node key's expiry, as the run's network maps give it. */
+typedef enum {
+    MICROLINK_KEY_EXPIRY_UNKNOWN = 0, /**< no map read in this run, or KeyExpiry did not read */
+    MICROLINK_KEY_EXPIRY_NONE,        /**< the node has no KeyExpiry: its key does not expire */
+    MICROLINK_KEY_EXPIRY_AT,          /**< it expires at the time given */
+} microlink_key_expiry_t;
+
+/**
+ * The node key's expiry: from the last map of this run that carried the
+ * device's own node, a full map or a streamed one (ml_key_expiry.h). For
+ * MICROLINK_KEY_EXPIRY_AT, *at (if not NULL) is its time in Unix seconds;
+ * otherwise 0. Each run starts with MICROLINK_KEY_EXPIRY_UNKNOWN.
+ */
+microlink_key_expiry_t microlink_get_key_expiry(microlink_t *ml, int64_t *at);
+
 /**
  * Copy the first of the netmap's DNSConfig.CertDomains (e.g. "dev.tailnet.ts.net"), the name
  * the control plane will publish an ACME dns-01 TXT record for. ESP_ERR_NOT_FOUND until the

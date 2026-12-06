@@ -1866,6 +1866,18 @@ static void parse_cert_domains(microlink_t *ml, cJSON *map_json, bool full) {
     }
 }
 
+/* The key's expiry from a map, full or streamed, that carries the device's own
+ * node; one that does not leaves it as it was (ml_key_expiry.h). */
+static void set_key_expiry(microlink_t *ml, cJSON *map_json) {
+    ml_key_expiry_store_t s = ml_key_expiry_store(ml);
+    if (!ml_key_expiry_take_map(&s, map_json)) return;
+    int64_t t;
+    microlink_key_expiry_t k = ml_key_expiry_get(&s, &t);
+    char at[21];
+    ESP_LOGD(TAG, "Key expiry: %s", k == MICROLINK_KEY_EXPIRY_AT ? i64_to_str(at, t) :
+             k == MICROLINK_KEY_EXPIRY_NONE ? "none" : "not known");
+}
+
 static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON *node = cJSON_GetObjectItem(map_json, "Node");
     if (!node) return;
@@ -1897,32 +1909,8 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
     }
 
-    /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
-    cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
-    if (key_expiry && key_expiry->valuestring) {
-        int yr, mo, dy, hr, mn, sc;
-        if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
-                   &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
-            yr >= 1970 && yr <= 2200 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
-            hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 60) {
-            /* Simple epoch calculation (approximate, no leap second) */
-            /* Days from year 1970 */
-            int64_t days = 0;
-            for (int y = 1970; y < yr; y++) {
-                days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
-            }
-            static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-            for (int m = 1; m < mo; m++) {
-                days += mdays[m];
-                if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
-            }
-            days += dy - 1;
-            ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
-            char epoch_str[21];
-            ESP_LOGI(TAG, "Key expiry: %s (epoch: %s)", key_expiry->valuestring,
-                     i64_to_str(epoch_str, ml->key_expiry_epoch));
-        }
-    }
+    /* The key's expiry, from this map's own node (ml_key_expiry.h). */
+    set_key_expiry(ml, map_json);
 
     /* Check Expired flag */
     cJSON *expired = cJSON_GetObjectItem(node, "Expired");
@@ -2439,6 +2427,8 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
         }
     }
 
+    /* A streamed map's own node sets the key's expiry, as a full map's. */
+    set_key_expiry(ml, update_json);
     parse_cert_domains(ml, update_json, false);
     parse_peers_from_map_response(ml, update_json);
     ml_filter_update_from_map(update_json);
@@ -3444,7 +3434,7 @@ void ml_coord_task(void *arg) {
                 }
 
                 /* Key expiry check (every 60s) — re-register if expired */
-                if (ml->key_expiry_epoch > 0 || ml->key_expired) {
+                if (ml->key_expired) {
                     static uint64_t last_expiry_check_ms = 0;
                     if (now - last_expiry_check_ms > 60000) {
                         last_expiry_check_ms = now;
@@ -3461,10 +3451,6 @@ void ml_coord_task(void *arg) {
                             state = COORD_RECONNECTING;
                             break;
                         }
-                        /* Warn 1 hour before expiry (rough uptime-based check) */
-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
-                         * approximate boot-relative time. For accurate check we'd need
-                         * SNTP, but this catches the Expired flag from the server. */
                     }
                 }
 

@@ -4,6 +4,7 @@ set(SRCS
     "src/ml_coord_tls.c"
     "src/ml_derp.c"
     "src/ml_derp_link.c"
+    "src/ml_key_expiry.c"
     "src/ml_derp_map_json.c"
     "src/ml_net_io.c"
     "src/ml_wg_mgr.c"

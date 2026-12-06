@@ -113,6 +113,12 @@ if(CJSON_DIR AND EXISTS "${CJSON_DIR}/cJSON.c")
                              ${ML_SRC}/include)
   target_link_libraries(test_derp_map PRIVATE cjson_host)
   add_test(NAME derp_map COMMAND test_derp_map)
+  # The node key's expiry, from map bodies as JSON.
+  add_executable(test_key_expiry test_key_expiry.c ${ML_SRC}/src/ml_key_expiry.c)
+  target_include_directories(test_key_expiry PRIVATE ${CMAKE_CURRENT_LIST_DIR}/include
+                             ${ML_SRC}/include)
+  target_link_libraries(test_key_expiry PRIVATE cjson_host)
+  add_test(NAME key_expiry COMMAND test_key_expiry)
 else()
   message(WARNING "cJSON not found (set CJSON_DIR or IDF_PATH); skipping packet filter and DERP map tests")
 endif()

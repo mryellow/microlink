@@ -674,6 +674,20 @@ ml_derp_map_t ml_derp_map(microlink_t *ml) {
     };
 }
 
+static void acme_mux_lock(void *ctx) {
+    taskENTER_CRITICAL(&((microlink_t *)ctx)->acme_mux);
+}
+
+static void acme_mux_unlock(void *ctx) {
+    taskEXIT_CRITICAL(&((microlink_t *)ctx)->acme_mux);
+}
+
+ml_key_expiry_store_t ml_key_expiry_store(microlink_t *ml) {
+    return (ml_key_expiry_store_t){
+        .e = &ml->key_expiry, .ctx = ml, .lock = acme_mux_lock, .unlock = acme_mux_unlock,
+    };
+}
+
 esp_err_t microlink_start(microlink_t *ml) {
     if (!ml) return ESP_ERR_INVALID_ARG;
     uint32_t stragglers = ml_tasks_alive(ml);
@@ -701,6 +715,9 @@ esp_err_t microlink_start(microlink_t *ml) {
      * its DERP attempts take both from its own maps (ml_derp_link.h). */
     ml_derp_map_t derp_map = ml_derp_map(ml);
     ml_derp_map_clear(&derp_map);
+    /* Nor a key expiry, until it has read a map (ml_key_expiry.h). */
+    ml_key_expiry_store_t expiry = ml_key_expiry_store(ml);
+    ml_key_expiry_run_start(&expiry);
 
     /* First boot of an OTA-updated firmware: arm its rollback timer */
     ml_ota_check_pending();
@@ -1201,6 +1218,15 @@ esp_err_t microlink_get_cert_domain(microlink_t *ml, char *buf, size_t len) {
     taskEXIT_CRITICAL(&ml->acme_mux);
     if (n == 0) return ESP_ERR_NOT_FOUND;
     return n >= len ? ESP_ERR_INVALID_SIZE : ESP_OK;
+}
+
+microlink_key_expiry_t microlink_get_key_expiry(microlink_t *ml, int64_t *at) {
+    if (!ml) {
+        if (at) *at = 0;
+        return MICROLINK_KEY_EXPIRY_UNKNOWN;
+    }
+    ml_key_expiry_store_t s = ml_key_expiry_store(ml);
+    return ml_key_expiry_get(&s, at);
 }
 
 esp_err_t microlink_set_dns_txt(microlink_t *ml, const char *name, const char *value,

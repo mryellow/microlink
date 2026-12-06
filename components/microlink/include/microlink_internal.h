@@ -17,6 +17,7 @@
 
 #include "microlink.h"
 #include "ml_derp_link.h"
+#include "ml_key_expiry.h"
 #include "ml_config_httpd.h"
 #include "ml_routes.h"
 #include "sdkconfig.h"
@@ -612,8 +613,9 @@ struct microlink_s {
     uint16_t derp_home_region;      /* Our PreferredDERP region */
     SemaphoreHandle_t derp_map_lock;
 
-    /* Key expiry (parsed from MapResponse self-node) */
-    int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
+    /* Key expiry (from each map that carries the self node, ml_key_expiry.h),
+     * under acme_mux; cleared at each start. */
+    ml_key_expiry_t key_expiry;
     bool key_expired;               /* true if Node.Expired == true */
 
     /* Resolved timing (set during init from config, 0 = default) */
@@ -716,6 +718,8 @@ void ml_net_io_task(void *arg);
 void ml_derp_tx_task(void *arg);
 /* The run's DERP map with its lock (ml_derp_link.h). */
 ml_derp_map_t ml_derp_map(microlink_t *ml);
+/* The run's key expiry with its lock, acme_mux (ml_key_expiry.h). */
+ml_key_expiry_store_t ml_key_expiry_store(microlink_t *ml);
 void ml_derp_disconnect(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
